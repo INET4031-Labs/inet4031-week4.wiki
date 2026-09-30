@@ -393,6 +393,28 @@ Now plain `kubectl get nodes` should work without `sudo` or the `k3s` prefix, as
 
 > **Discussion Q7:** You just turned a single VM into a "cluster." What word is doing a lot of work in that sentence? How is a one-node Kubernetes cluster different from the kind you'd actually run in production, and why practice on one anyway?
 
+### Get your web image into containerd
+
+k3s runs its own container runtime (containerd), completely separate from the Docker daemon that built your `web` image back in Part 4. Before Kubernetes can run that image later in this Part, containerd needs an actual copy of it, having it sit in Docker doesn't make it visible to k3s at all. This step needs k3s actually installed and running first, which is why it comes after Step 1, not before.
+
+Compose names the image it builds after the project folder and the service, `week-4-web`, don't confuse it with `incident-tracker`, that's Week 3's image, a different one sitting in the same `docker images` list.
+
+Export it and import it into containerd:
+
+```
+docker save week-4-web:latest -o web-image.tar
+sudo k3s ctr images import web-image.tar
+rm web-image.tar
+```
+
+Confirm it landed:
+
+```
+sudo k3s ctr images ls | grep -i web
+```
+
+You should see `docker.io/library/week-4-web:latest` in the output, that's the exact reference Step 3 uses.
+
 ### Step 2: Install kompose
 
 ```
@@ -416,7 +438,8 @@ You should see new YAML files, roughly one `-deployment.yaml` per service, a `-s
 > **⚠️ `kompose` will skip the `db` Service entirely, and warn about it:** `WARN Service "db" won't be created because 'ports' is not specified`. Compose gives every service a hostname automatically, regardless of whether it publishes a port, Kubernetes doesn't, a Service object is what creates that DNS entry. Since `db` never declared a `ports:` block (on purpose, it never needed to be reachable from outside the Compose network), `kompose` has nothing to build a Service from, and skips it. Without fixing this, `web`'s connection to a host named `db` will fail once deployed, there's no such name inside the cluster.
 >
 > Create `db-service.yaml` yourself, matching the exact structure `kompose` already used for `web-service.yaml`, just pointed at `db` and Postgres's port instead:
-> ```yaml
+> ```
+> cat > db-service.yaml << 'EOF'
 > apiVersion: v1
 > kind: Service
 > metadata:
@@ -430,13 +453,14 @@ You should see new YAML files, roughly one `-deployment.yaml` per service, a `-s
 >       targetPort: 5432
 >   selector:
 >     io.kompose.service: db
+> EOF
 > ```
 >
 > A second warning, `File don't exist or failed to check if the directory is empty: stat :/var/lib/postgresql/data`, is a separate `kompose` quirk, it's trying to inspect that path as if it were a real directory on your VM, when it only exists inside the container or inside Docker's own volume storage. `db-data-persistentvolumeclaim.yaml` still got created despite the warning, this one isn't expected to block you, confirm that once you actually deploy rather than assuming.
 >
-> **A third problem `kompose` won't warn you about at all:** open `web-deployment.yaml` and look at its `image:` line, it says `image: web`. Your compose file never gave `web` a real image, it used `build: ./app`, so `kompose` had nothing to convert and just guessed. `web:latest` doesn't exist anywhere, deploying this as-is fails with `ImagePullBackOff` the moment Kubernetes tries to pull it from Docker Hub. Fix it now, before Step 5, using the exact image name `sudo k3s ctr images ls | grep -i week` printed back in Part 2:
+> **A third problem `kompose` won't warn you about at all:** open `web-deployment.yaml` and look at its `image:` line, it says `image: web`. Your compose file never gave `web` a real image, it used `build: ./app`, so `kompose` had nothing to convert and just guessed. `web:latest` doesn't exist anywhere, deploying this as-is fails with `ImagePullBackOff` the moment Kubernetes tries to pull it from Docker Hub. Fix it now, before Step 5:
 > ```yaml
->           image: <exact name from k3s ctr images ls>
+>           image: docker.io/library/week-4-web:latest
 >           imagePullPolicy: IfNotPresent
 > ```
 > `imagePullPolicy: IfNotPresent` matters here too, without it Kubernetes may still try to check a registry for a newer version and fail the same way.
@@ -469,9 +493,23 @@ If it's there as a literal `value:`, delete that line and replace it with:
 
 If there's no `POSTGRES_PASSWORD` entry in `db-deployment.yaml` at all, add a whole new `env:` list entry with that same `name:`/`valueFrom:` block. Either way, the end result is the same: an explicit `secretKeyRef` for `POSTGRES_PASSWORD`.
 
-**3. `web-deployment.yaml` always needs the same, for both `POSTGRES_PASSWORD` and `FLASK_SECRET_KEY`**, added to its `env:` list alongside its existing `envFrom:` (which still supplies `POSTGRES_USER`, `POSTGRES_DB`, and anything else non-sensitive):
+**3. `web-deployment.yaml` always needs the same, for both `POSTGRES_PASSWORD` and `FLASK_SECRET_KEY`.** Find this part of the file, the single container entry under `containers:`:
 
 ```yaml
+      containers:
+        - envFrom:
+            - configMapRef:
+                name: env
+          image: docker.io/library/week-4-web:latest
+```
+
+Add a new `env:` key as a sibling of `envFrom:` and `image:`, same indentation, right between them:
+
+```yaml
+      containers:
+        - envFrom:
+            - configMapRef:
+                name: env
           env:
             - name: FLASK_SECRET_KEY
               valueFrom:
@@ -483,9 +521,10 @@ If there's no `POSTGRES_PASSWORD` entry in `db-deployment.yaml` at all, add a wh
                 secretKeyRef:
                   name: db-credentials
                   key: POSTGRES_PASSWORD
+          image: docker.io/library/week-4-web:latest
 ```
 
-An explicit `env:` entry overrides whatever the same variable name would otherwise get from `envFrom:`, so `web` keeps getting everything else from the ConfigMap regardless.
+`envFrom:`, `env:`, and `image:` are three separate properties of the same one container, the `-` before `envFrom:` marks where that container's block starts, everything at that same indent level underneath it, `env:` and `image:` included, belongs to it too. An explicit `env:` entry overrides whatever the same variable name would otherwise get from `envFrom:`, so `web` keeps getting everything else (`POSTGRES_USER`, `POSTGRES_DB`, and anything else non-sensitive) from the ConfigMap regardless.
 
 > **⚠️ Type every `key:` exactly, underscores, not hyphens.** It has to match the variable name in `.env` character-for-character. Get it wrong (`POSTGRES-PASSWORD` instead of `POSTGRES_PASSWORD`) and nothing fails immediately, `kubectl describe pod` will still show the value as `<set to the key 'POSTGRES-PASSWORD' in secret 'db-credentials'>` looking basically fine at a glance. The actual failure, `CreateContainerConfigError`, `couldn't find key ... in Secret`, only shows up once you deploy. Sanity-check every `key:` line against `.env` before moving on:
 > ```
@@ -500,7 +539,45 @@ grep -l "$(grep POSTGRES_PASSWORD .env | cut -d '=' -f2)" *.yaml
 grep -l "$(grep FLASK_SECRET_KEY .env | cut -d '=' -f2)" *.yaml
 ```
 
-Whatever those commands return (if anything) still has a plaintext copy alongside the explicit Secret reference you just added, delete that plaintext line, don't just leave both in place.
+If `env-configmap.yaml` shows up in either result, that's a ConfigMap, not a Secret, Kubernetes gives it no special protection at all, anyone who can read it can read the value in plain text. It'll look something like this, with one or both sensitive keys sitting right next to the ones that are actually fine to leave as plain config:
+
+```yaml
+apiVersion: v1
+data:
+  HOST_PORT: "8080"
+  POSTGRES_DB: incidents
+  POSTGRES_PASSWORD: f4d86aacc6041760ded053bb0e6c4e9d
+  POSTGRES_USER: incident_app
+  FLASK_SECRET_KEY: 04f598e0451e089e1b00c6c9786da974
+kind: ConfigMap
+metadata:
+  labels:
+    io.kompose.service: web-env
+  name: env
+```
+
+Delete the `POSTGRES_PASSWORD:` and `FLASK_SECRET_KEY:` lines specifically, nothing else, so it ends up looking like this instead:
+
+```yaml
+apiVersion: v1
+data:
+  HOST_PORT: "8080"
+  POSTGRES_DB: incidents
+  POSTGRES_USER: incident_app
+kind: ConfigMap
+metadata:
+  labels:
+    io.kompose.service: web-env
+  name: env
+```
+
+`HOST_PORT`, `POSTGRES_DB`, and `POSTGRES_USER` aren't secrets, a port number, a database name, and a username don't need protecting the way a password does, they're fine to leave in the ConfigMap as-is. The explicit `env:` entries you added in Step 3 already cover `web` getting the real values for the two you just deleted here, from the Secret instead, so nothing actually breaks by removing them from the ConfigMap, this step is purely about not leaving a second, unprotected copy sitting around.
+
+After editing, apply the updated ConfigMap so the change actually takes effect, not just on disk:
+
+```
+kubectl apply -f env-configmap.yaml
+```
 
 > **Discussion Q8:** `kompose` handled the exact same kind of variable three different ways across `db` and `web`, inlined, dropped, and (if you saw it happen) leaked into a ConfigMap. Why would a conversion tool be this inconsistent about something as basic as "is this a secret"? What is it actually looking at to decide?
 
