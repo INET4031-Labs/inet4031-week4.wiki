@@ -61,20 +61,21 @@ Create a new Google Doc for Week 4, same as previous weeks.
 
 ```
 git clone https://github.com/INET4031-Labs/inet4031-week4.git temp-week4
-ls -la temp-week4
-```
-
-Check the layout before moving anything, same habit as Week 3. Once you've confirmed where `app.py`, `requirements.txt`, and any templates actually live in the clone:
-
-```
 mkdir -p week-4/app
-mv temp-week4/* week-4/app/
-mv temp-week4/.[!.]* week-4/app/ 2>/dev/null
+mv temp-week4/app/* week-4/app/
+mv temp-week4/app/.[!.]* week-4/app/ 2>/dev/null
 rm -rf temp-week4
-git rm --cached week-4/app
 ```
 
-Open `week-4/app/app.py` and find how it connects to a database. Look for something like `os.environ.get("DATABASE_URL")` or similar, you'll need that exact variable name in Part 3.
+The starter repo keeps its files inside its own `app/` folder, alongside a `.gitignore` and `README.md` you don't need, so the move targets `temp-week4/app/`, not `temp-week4/` itself. Confirm what landed:
+
+```
+ls -la week-4/app/
+```
+
+You should see `app.py`, `requirements.txt`, `Dockerfile`, `.dockerignore`, and a `templates/` folder directly inside `week-4/app/`, not nested any deeper.
+
+Open `week-4/app/app.py` and skim how it connects to a database. It reads `DATABASE_URL` if set, otherwise it builds a connection string from `POSTGRES_USER`, `POSTGRES_PASSWORD`, and `POSTGRES_DB` against a host named `db`, the Compose service name from Part 2. It also reads `FLASK_SECRET_KEY`, you'll set that for real in Part 3 instead of leaving it at its default.
 
 ```
 git add week-4/app
@@ -158,15 +159,18 @@ HOST_PORT=8080
 POSTGRES_USER=replace-me
 POSTGRES_PASSWORD=replace-me
 POSTGRES_DB=replace-me
+FLASK_SECRET_KEY=replace-me
 EOF
 cp .env.example .env
 ```
 
-Fill in real values in `.env`. `POSTGRES_USER` and `POSTGRES_DB` can be simple names like `incident_app` and `incidents`, generate a real password for `POSTGRES_PASSWORD`:
+Fill in real values in `.env`. `POSTGRES_USER` and `POSTGRES_DB` can be simple names like `incident_app` and `incidents`, generate real values for `POSTGRES_PASSWORD` and `FLASK_SECRET_KEY`:
 
 ```
 python3 -c "import secrets; print(secrets.token_hex(16))"
 ```
+
+Run that twice, once for each. The app defaults `FLASK_SECRET_KEY` to `'dev'` if it's missing, which works, but leaving a real deployment on a default secret is exactly the habit Week 3 was about breaking.
 
 Restrict who can even read the file, since it now holds a real credential:
 
@@ -249,9 +253,10 @@ If you want to see persistence actually fail, you can run `docker compose down -
 
 ## Part 6: Branch, Commit, and Open a Pull Request
 
-Same workflow as Week 3.
+Same workflow as Week 3. Make sure you're back at your repo root first, not still inside `week-4/`:
 
 ```
+cd ~/inet4031-<your-username>
 git checkout -b add-compose-stack
 git status
 git add week-4/docker-compose.yml week-4/.env.example week-4/app
@@ -352,6 +357,8 @@ df -h /
 
 If you're under roughly 10 GB free, run `docker image prune` before continuing.
 
+Stay in `week-4/` for the rest of Part 8, everything below assumes you're still here.
+
 ### Step 1: Install k3s
 
 ```
@@ -373,50 +380,129 @@ chmod 600 ~/.kube/config
 sudo chown $USER ~/.kube/config
 ```
 
+`kubectl` checks the `KUBECONFIG` environment variable before it falls back to `~/.kube/config`, so if anything already set `KUBECONFIG` to point at the root-owned `/etc/rancher/k3s/k3s.yaml`, it'll ignore the file you just made readable. Force it explicitly rather than hoping nothing else set it first:
+
+```
+echo 'export KUBECONFIG=$HOME/.kube/config' >> ~/.bashrc
+export KUBECONFIG=$HOME/.kube/config
+```
+
 Now plain `kubectl get nodes` should work without `sudo` or the `k3s` prefix, assuming `kubectl` is on your `PATH` (k3s installs it as `/usr/local/bin/kubectl` by default).
+
+> **⚠️ If you still get a permission error mentioning `/etc/rancher/k3s/k3s.yaml`:** this isn't a case of something else overriding a correctly-set `KUBECONFIG`, it's that `/usr/local/bin/kubectl` on a k3s install is a symlink to the k3s binary itself, not the standalone upstream `kubectl`, and it hardcodes `/etc/rancher/k3s/k3s.yaml` as its default the moment `KUBECONFIG` isn't set in the *current* shell. Unsetting `KUBECONFIG` will not fix this, it needs to be actively set. If you already ran the `export` above and it's still failing, you're almost certainly in a different terminal window or a fresh SSH session than the one you ran it in, `~/.bashrc` only takes effect for new shells, not ones already open. Run `echo $KUBECONFIG` right now, if it's empty, run the `export KUBECONFIG=$HOME/.kube/config` line again in this exact terminal.
 
 > **Discussion Q7:** You just turned a single VM into a "cluster." What word is doing a lot of work in that sentence? How is a one-node Kubernetes cluster different from the kind you'd actually run in production, and why practice on one anyway?
 
 ### Step 2: Install kompose
 
 ```
-curl -L https://github.com/kubernetes/kompose/releases/latest/download/kompose-linux-amd64 -o kompose
+curl -L https://github.com/kubernetes/kompose/releases/latest/download/kompose-linux-$(dpkg --print-architecture) -o kompose
 chmod +x kompose
 sudo mv kompose /usr/local/bin/kompose
 kompose version
 ```
 
+`$(dpkg --print-architecture)` grabs the right build for your VM's actual CPU architecture (`amd64` or `arm64`), same approach Part 4 already used for Docker's repo. If you hardcode `amd64` here instead and your VM happens to be `arm64` (common if you're running VirtualBox or UTM on Apple Silicon), the binary downloads fine but fails with `Exec format error` the moment you try to run it, that's a kernel-level architecture mismatch, not a bad download.
+
 ### Step 3: Convert your Compose file
 
 ```
-cd week-4
 kompose convert
 ls
 ```
 
 You should see new YAML files, roughly one `-deployment.yaml` per service, a `-service.yaml` for each, and a `-persistentvolumeclaim.yaml` for the volume. Open each one and skim it.
 
-> **⚠️ Check this before going further:** open **both** `web-deployment.yaml` and `db-deployment.yaml` and look for your Postgres password. `web` reads the same `.env` file `db` does, so if `kompose convert` inlines secrets as plain text, it's just as likely to show up in `web`'s manifest as `db`'s. This is exactly the kind of thing Week 3 taught you to keep out of version control. If you find it sitting there in plain text in either file, don't commit these files yet, fix it in Step 4 first.
+> **⚠️ `kompose` will skip the `db` Service entirely, and warn about it:** `WARN Service "db" won't be created because 'ports' is not specified`. Compose gives every service a hostname automatically, regardless of whether it publishes a port, Kubernetes doesn't, a Service object is what creates that DNS entry. Since `db` never declared a `ports:` block (on purpose, it never needed to be reachable from outside the Compose network), `kompose` has nothing to build a Service from, and skips it. Without fixing this, `web`'s connection to a host named `db` will fail once deployed, there's no such name inside the cluster.
+>
+> Create `db-service.yaml` yourself, matching the exact structure `kompose` already used for `web-service.yaml`, just pointed at `db` and Postgres's port instead:
+> ```yaml
+> apiVersion: v1
+> kind: Service
+> metadata:
+>   labels:
+>     io.kompose.service: db
+>   name: db
+> spec:
+>   ports:
+>     - name: "5432"
+>       port: 5432
+>       targetPort: 5432
+>   selector:
+>     io.kompose.service: db
+> ```
+>
+> A second warning, `File don't exist or failed to check if the directory is empty: stat :/var/lib/postgresql/data`, is a separate `kompose` quirk, it's trying to inspect that path as if it were a real directory on your VM, when it only exists inside the container or inside Docker's own volume storage. `db-data-persistentvolumeclaim.yaml` still got created despite the warning, this one isn't expected to block you, confirm that once you actually deploy rather than assuming.
+>
+> **A third problem `kompose` won't warn you about at all:** open `web-deployment.yaml` and look at its `image:` line, it says `image: web`. Your compose file never gave `web` a real image, it used `build: ./app`, so `kompose` had nothing to convert and just guessed. `web:latest` doesn't exist anywhere, deploying this as-is fails with `ImagePullBackOff` the moment Kubernetes tries to pull it from Docker Hub. Fix it now, before Step 5, using the exact image name `sudo k3s ctr images ls | grep -i week` printed back in Part 2:
+> ```yaml
+>           image: <exact name from k3s ctr images ls>
+>           imagePullPolicy: IfNotPresent
+> ```
+> `imagePullPolicy: IfNotPresent` matters here too, without it Kubernetes may still try to check a registry for a newer version and fail the same way.
 
-### Step 4: Fix any leaked secret
+### Step 4: Wire up the secrets `kompose` won't handle for you
 
-Create a real Kubernetes Secret directly from the `.env` file you already have, rather than retyping the password on the command line where it would sit in your shell history in plain text:
+`kompose` treats variable names that look sensitive (`PASSWORD`, `SECRET`, and similar) inconsistently, sometimes it inlines them as plain text, sometimes it puts them in a ConfigMap, and sometimes, as you may have already found, it just drops them entirely, no ConfigMap entry, no Secret, nothing. A silent drop is worse than a leak, a leak at least shows up in a search, a drop just looks fine until the app fails to connect at runtime. So don't treat this as "fix it if you find it leaked", both Deployments need explicit references to the Secret regardless of what `kompose` actually did with these variables.
+
+**1. Create the Secret**, pulling straight from `.env` rather than retyping any value anywhere:
 
 ```
 kubectl create secret generic db-credentials --from-env-file=.env
 ```
 
-This creates one Secret holding every key in `.env` (`HOST_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`), keyed by the same variable names. Now edit **every** generated deployment file where `POSTGRES_PASSWORD` shows up as a literal value, `db-deployment.yaml` for sure, and `web-deployment.yaml` too if it's there, replacing the plain-text value with a reference to the secret:
+**2. `db-deployment.yaml` always needs an explicit `POSTGRES_PASSWORD` override.** Look for an entry like this:
 
 ```yaml
-        - name: POSTGRES_PASSWORD
-          valueFrom:
-            secretKeyRef:
-              name: db-credentials
-              key: POSTGRES_PASSWORD
+            - name: POSTGRES_PASSWORD
+              value: f4d86aacc6041760ded053bb0e6c4e9d
 ```
 
-> **Discussion Q8:** Why does this problem exist at all, given that you were already careful with `.env` and `.gitignore` back in Week 3 and again this week? What changed about where the secret was stored the moment `kompose convert` ran?
+If it's there as a literal `value:`, delete that line and replace it with:
+
+```yaml
+              valueFrom:
+                secretKeyRef:
+                  name: db-credentials
+                  key: POSTGRES_PASSWORD
+```
+
+If there's no `POSTGRES_PASSWORD` entry in `db-deployment.yaml` at all, add a whole new `env:` list entry with that same `name:`/`valueFrom:` block. Either way, the end result is the same: an explicit `secretKeyRef` for `POSTGRES_PASSWORD`.
+
+**3. `web-deployment.yaml` always needs the same, for both `POSTGRES_PASSWORD` and `FLASK_SECRET_KEY`**, added to its `env:` list alongside its existing `envFrom:` (which still supplies `POSTGRES_USER`, `POSTGRES_DB`, and anything else non-sensitive):
+
+```yaml
+          env:
+            - name: FLASK_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: db-credentials
+                  key: FLASK_SECRET_KEY
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: db-credentials
+                  key: POSTGRES_PASSWORD
+```
+
+An explicit `env:` entry overrides whatever the same variable name would otherwise get from `envFrom:`, so `web` keeps getting everything else from the ConfigMap regardless.
+
+> **⚠️ Type every `key:` exactly, underscores, not hyphens.** It has to match the variable name in `.env` character-for-character. Get it wrong (`POSTGRES-PASSWORD` instead of `POSTGRES_PASSWORD`) and nothing fails immediately, `kubectl describe pod` will still show the value as `<set to the key 'POSTGRES-PASSWORD' in secret 'db-credentials'>` looking basically fine at a glance. The actual failure, `CreateContainerConfigError`, `couldn't find key ... in Secret`, only shows up once you deploy. Sanity-check every `key:` line against `.env` before moving on:
+> ```
+> grep -A3 secretKeyRef *.yaml
+> ```
+> Compare what that prints against `cat .env`, every `key:` value should match a variable name in `.env` exactly.
+
+**4. Now sweep for anything that actually did leak**, in either a literal `value:` or a ConfigMap, and remove it, this is real cleanup, not just tidiness, a plaintext copy sitting anywhere in these files is exactly what Week 3 taught you to avoid:
+
+```
+grep -l "$(grep POSTGRES_PASSWORD .env | cut -d '=' -f2)" *.yaml
+grep -l "$(grep FLASK_SECRET_KEY .env | cut -d '=' -f2)" *.yaml
+```
+
+Whatever those commands return (if anything) still has a plaintext copy alongside the explicit Secret reference you just added, delete that plaintext line, don't just leave both in place.
+
+> **Discussion Q8:** `kompose` handled the exact same kind of variable three different ways across `db` and `web`, inlined, dropped, and (if you saw it happen) leaked into a ConfigMap. Why would a conversion tool be this inconsistent about something as basic as "is this a secret"? What is it actually looking at to decide?
 
 ### Security checkpoint
 
@@ -437,6 +523,16 @@ kubectl apply -f .
 kubectl get pods
 ```
 
+> **⚠️ If `web` goes into `CrashLoopBackOff` with a password authentication error in its logs** (`kubectl logs <pod-name>`, look for `psycopg2.OperationalError: ... password authentication failed`), this isn't a config mistake, it's a Postgres quirk worth knowing about. Postgres only reads `POSTGRES_PASSWORD` the very first time its data directory gets initialized, every restart after that, it ignores the env var entirely and uses whatever password got baked in at that first init. If you've deleted and recreated pods, edited the Secret, or changed `.env` at any point without also clearing out `db-data`, the PVC may be holding a Postgres instance whose real password no longer matches what `web` is sending it. Since there's no real data worth preserving yet, the fix is to wipe the volume and let it reinitialize clean:
+> ```
+> kubectl delete deployment db
+> kubectl delete pvc db-data
+> kubectl apply -f db-data-persistentvolumeclaim.yaml
+> kubectl apply -f db-deployment.yaml
+> kubectl apply -f web-deployment.yaml
+> ```
+> Deleting the Deployment first frees the PVC to actually be deleted, k3s's default storage provisioner removes the underlying data when the PVC goes, it doesn't just detach it. The Deployment only *references* a PVC by name, it doesn't create one, so `db-data-persistentvolumeclaim.yaml` has to be reapplied explicitly or `db`'s pod will sit stuck in `Pending`, waiting on a volume that no longer exists.
+
 Give it a minute, then check again until both pods show `Running`.
 
 **Take a screenshot of `kubectl get pods` with both pods in `Running` status, and add it to your Google Doc.**
@@ -452,12 +548,19 @@ kubectl get svc
 Kubernetes Services aren't automatically reachable from outside the cluster the way Compose's `ports:` mapping was. Use `kubectl port-forward` to bridge your VM's port 8080 to the app running inside the cluster:
 
 ```
-kubectl port-forward service/web 8080:5000
+kubectl port-forward --address 0.0.0.0 service/web 8080:8080
 ```
+
+Two things about this command worth knowing:
+
+- **The port**, `8080:8080`, not `8080:5000`. `kubectl port-forward` needs the *Service's* own port, not the container's. `web-service.yaml` (generated back in Step 3) maps `port: 8080` to `targetPort: 5000`, that translation to the container's actual port already happens inside the Service.
+- **`--address 0.0.0.0`**, without it, `kubectl port-forward` binds to `127.0.0.1` only, the VM's loopback interface, not its actual network interface. SSH and Docker's `-p` flag both default to binding every interface, which is why VirtualBox's port forwarding rule has worked for everything else so far without needing a second thought. `kubectl port-forward` is the exception, traffic arriving through the VirtualBox rule reaches the VM's real interface and finds nothing listening there without this flag, it just gets silently dropped, no error, nothing loads.
 
 Leave that running, then open `http://localhost:8080` on your own computer, same port forwarding rule from Week 3, same address, but Kubernetes is what's actually serving the request now, not Compose.
 
 **Take a screenshot of the app loading in your browser at `http://localhost:8080`, served through Kubernetes this time, and add it to your Google Doc.**
+
+`kubectl port-forward` runs in the foreground and doesn't give you your prompt back, it's meant to keep running while you test. Open a **second terminal** (or SSH session) for everything else from here on, including Step 7, don't `Ctrl+C` out of this one until you're done testing.
 
 Check whether your Discussion Q6 guess was right:
 
@@ -508,13 +611,13 @@ Files that should exist in your repo:
 - `week-4/docker-compose.yml`
 - `week-4/.env.example`
 - `week-4/README.md`
-- `week-4/*-deployment.yaml`, `week-4/*-service.yaml`, `week-4/*-persistentvolumeclaim.yaml` (from `kompose convert`)
+- `week-4/*-deployment.yaml`, `week-4/*-service.yaml` (including the hand-written `db-service.yaml`), `week-4/*-persistentvolumeclaim.yaml`, `week-4/env-configmap.yaml` (from `kompose convert`)
 - `.gitignore` (repo root, now containing both `week-3/app/.env` and `week-4/.env`)
 
 Files that should **not** exist in your repo:
 
 - `week-4/.env`
-- Any Kubernetes manifest still containing a plain-text `POSTGRES_PASSWORD`
+- Any Kubernetes manifest, including `env-configmap.yaml`, still containing a plain-text `POSTGRES_PASSWORD` or `FLASK_SECRET_KEY`
 
 Plus answers to all eleven discussion questions above, submitted in your Google Doc via Canvas.
 
@@ -522,4 +625,4 @@ Plus answers to all eleven discussion questions above, submitted in your Google 
 
 ## Preparing for Next Week
 
-Everything you built this week lived and died inside a single VM, manifests applied by hand with kubectl, whatever configuration existed only because someone remembered to type it. Next week starts treating that infrastructure as actual code instead, Infrastructure as Code, using OpenTofu (an open-source fork of Terraform) to define the same kind of resources declaratively, so a change goes through a reviewable plan instead of a one-off command nobody wrote down.
+Everything you built this week lived and died inside a single VM, manifests applied by hand with `kubectl`, whatever configuration existed only because someone remembered to type it. Next week starts treating that infrastructure as actual code instead, Infrastructure as Code, using OpenTofu (an open-source fork of Terraform) to define the same kind of resources declaratively, so a change goes through a reviewable plan instead of a one-off command nobody wrote down.
