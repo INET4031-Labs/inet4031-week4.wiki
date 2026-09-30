@@ -71,6 +71,7 @@ mkdir -p week-4/app
 mv temp-week4/* week-4/app/
 mv temp-week4/.[!.]* week-4/app/ 2>/dev/null
 rm -rf temp-week4
+git rm --cached week-4/app
 ```
 
 Open `week-4/app/app.py` and find how it connects to a database. Look for something like `os.environ.get("DATABASE_URL")` or similar, you'll need that exact variable name in Part 3.
